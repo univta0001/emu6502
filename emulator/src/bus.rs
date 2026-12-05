@@ -21,6 +21,8 @@ use crate::vidhd::VidHD;
 
 use crate::videoterm::Videoterm;
 
+use crate::passport::PassportCard;
+
 use strum::EnumIter;
 
 #[cfg(feature = "serde_support")]
@@ -100,6 +102,7 @@ pub enum IODevice {
     Saturn(u8),
     VidHD,
     Videoterm,
+    Passport,
 }
 
 impl From<IODevice> for &str {
@@ -120,6 +123,7 @@ impl From<IODevice> for &str {
             IODevice::Saturn(_) => "Saturn",
             IODevice::VidHD => "VidHD",
             IODevice::Videoterm => "Videx Videoterm",
+            IODevice::Passport => "Passport MIDI",
         }
     }
 }
@@ -224,6 +228,9 @@ pub struct Bus {
     pub videoterm: Videoterm,
 
     #[cfg_attr(feature = "serde_support", serde(default))]
+    pub passport: PassportCard,
+
+    #[cfg_attr(feature = "serde_support", serde(default))]
     pub disable_noslot_clock: bool,
 }
 
@@ -322,6 +329,7 @@ impl Bus {
             dongle: Dongle::None,
             vidhd: VidHD,
             videoterm: Videoterm::default(),
+            passport: PassportCard::new(),
             disable_noslot_clock: false,
         };
 
@@ -406,6 +414,9 @@ impl Bus {
             self.harddisk.reset();
             self.harddisk.set_apple2(!self.video.is_apple2e());
         }
+
+        // Passport MIDI reset (the emulator supports one card).
+        self.passport.reset();
     }
 
     #[inline]
@@ -424,6 +435,12 @@ impl Bus {
             // happen on the cycle a sample is taken, just before it.
             let (audio, disk) = (&mut self.audio, &mut self.disk);
             audio.tick_with_disk(disk);
+
+            // Passport MIDI: tick the single card's ACIA and PTM at the fixed
+            // 1,020,484 Hz Apple II clock rate, independent of emulation speed.
+            if self.passport.is_enabled() {
+                self.passport.tick_emulated_cycle();
+            }
         }
 
         if !self.disable_disk && self.disk.is_motor_off_pending() {
@@ -532,6 +549,7 @@ impl Bus {
                 || device == IODevice::Disk13
                 || device == IODevice::HardDisk
                 || device == IODevice::VidHD
+                || device == IODevice::Passport
             {
                 for (i, item) in self.io_slot.iter_mut().enumerate().take(8).skip(1) {
                     if i != slot && (*item == device) {
@@ -539,25 +557,57 @@ impl Bus {
                     }
                 }
             }
+
+            let replacing_passport =
+                self.io_slot[slot] == IODevice::Passport && device != IODevice::Passport;
             self.io_slot[slot] = device;
+
+            if device == IODevice::Passport || replacing_passport {
+                // Passport is a singleton. Registering it in another slot moves
+                // the card; replacing/removing it starts from a clean state.
+                self.passport.reset();
+            }
         }
         self.setup_vidhd();
     }
 
     pub fn unregister_device(&mut self, slot: usize) {
         if slot < self.io_slot.len() {
+            let removed_passport = self.io_slot[slot] == IODevice::Passport;
             self.io_slot[slot] = IODevice::None;
+            if removed_passport {
+                self.passport.reset();
+            }
         }
         self.setup_vidhd();
     }
 
     pub fn clear_device(&mut self, device: IODevice) {
+        let mut cleared_passport = false;
         for item in self.io_slot.iter_mut().take(8).skip(1) {
             if *item == device {
-                *item = IODevice::None
+                *item = IODevice::None;
+                cleared_passport |= device == IODevice::Passport;
             }
         }
+        if cleared_passport {
+            self.passport.reset();
+        }
         self.setup_vidhd();
+    }
+
+    /// Return the slot containing the single Passport card, if installed.
+    pub fn passport_slot(&self) -> Option<usize> {
+        self.io_slot
+            .iter()
+            .position(|device| *device == IODevice::Passport)
+    }
+
+    /// Set the nominal Passport clock cycles that elapse per emulated CPU cycle.
+    /// `1.0` means normal speed; `1.0 / speed_ratio` means the CPU runs
+    /// `speed_ratio` times faster than the Passport's fixed 1,020,484 Hz clock.
+    pub fn set_passport_speed_ratio(&mut self, speed_ratio: f64) {
+        self.passport.set_speed_ratio(speed_ratio);
     }
 
     fn shadow_memory_to_vram(&mut self, addr: u16, data: u8) {
@@ -666,6 +716,9 @@ impl Bus {
                 let mut saturn = Saturn(no);
                 let floating_value = self.read_floating_bus();
                 card_io_access!(self, saturn, addr, value, floating_value, write_flag)
+            }
+            IODevice::Passport => {
+                card_io_access!(self, self.passport, addr, value, 0, write_flag)
             }
             _ => self.read_floating_bus() & 0x7f,
         }
@@ -905,6 +958,11 @@ impl Bus {
             && let Some(irq_val) = self.mouse.poll_irq()
         {
             return Some(irq_val);
+        }
+
+        // Passport MIDI IRQ - check before disable_audio so MIDI IRQs work with audio disabled
+        if self.passport.is_enabled() && self.passport.irq_pending() {
+            return Some(0); // IRQ vector is handled by CPU
         }
 
         if self.disable_audio {

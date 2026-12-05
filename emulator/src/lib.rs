@@ -12,6 +12,7 @@ pub mod network;
 pub mod noslotclock;
 pub mod ntsc;
 pub mod parallel;
+pub mod passport;
 pub mod ramfactor;
 pub mod trace;
 pub mod video;

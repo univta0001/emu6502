@@ -42,31 +42,43 @@ impl Renderer {
     /// configures the vertex input state to match `DrawVert`, and advertises texture
     /// management to ImGui (which then owns the font atlas texture).
     pub fn new(device: &Device, window: &Window, imgui_context: &mut imgui::Context) -> Result<Self, Box<dyn Error>> {
+        let format = device.get_swapchain_texture_format(window);
+
+        let spirv = (
+            ShaderFormat::SPIRV,
+            c"main",
+            include_bytes!(concat!(env!("OUT_DIR"), "/imgui.vert.spv")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/imgui.frag.spv")).as_slice(),
+        );
+        // Metal takes MSL, but a SPIR-V device (e.g. MoltenVK) is possible on Apple too.
+        #[cfg(target_vendor = "apple")]
+        let spirv = if device.get_shader_formats() & ShaderFormat::MSL == ShaderFormat::MSL {
+            (
+                ShaderFormat::MSL,
+                c"main0", // spirv-cross renames `main` to `main0` when emitting MSL.
+                include_bytes!(concat!(env!("OUT_DIR"), "/imgui.vert.metal")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/imgui.frag.metal")).as_slice(),
+            )
+        } else {
+            spirv
+        };
+        let (shader_format, entrypoint, vert_code, frag_code) = spirv;
+
         // Load and configure vertex shader
         let vert = device
             .create_shader()
-            .with_code(
-                ShaderFormat::SPIRV,
-                include_bytes!(concat!(env!("OUT_DIR"), "/imgui.vert.spv")),
-                ShaderStage::Vertex,
-            )
+            .with_code(shader_format, vert_code, ShaderStage::Vertex)
             .with_uniform_buffers(1)
-            .with_entrypoint(c"main")
+            .with_entrypoint(entrypoint)
             .build()?;
 
         // Load and configure fragment shader
         let frag = device
             .create_shader()
-            .with_code(
-                ShaderFormat::SPIRV,
-                include_bytes!(concat!(env!("OUT_DIR"), "/imgui.frag.spv")),
-                ShaderStage::Fragment,
-            )
+            .with_code(shader_format, frag_code, ShaderStage::Fragment)
             .with_samplers(1)
-            .with_entrypoint(c"main")
+            .with_entrypoint(entrypoint)
             .build()?;
-
-        let format = device.get_swapchain_texture_format(window);
 
         // Build the graphics pipeline
         let pipeline = device

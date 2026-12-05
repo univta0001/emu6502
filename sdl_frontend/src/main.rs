@@ -3821,7 +3821,8 @@ impl App {
 
             video_subsystem.text_input().start(&window);
 
-            let device = Device::new(ShaderFormat::SPIRV, false)?.with_window(&window)?;
+            let device =
+                Device::new(&video_subsystem, ShaderFormat::SPIRV, false)?.with_window(&window)?;
 
             let sampler = device.create_sampler(
                 SamplerCreateInfo::new()

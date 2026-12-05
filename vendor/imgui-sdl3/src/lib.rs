@@ -16,7 +16,7 @@
 //!         .resizable()
 //!         .build()?;
 //!
-//!     let device = Device::new(ShaderFormat::SPIRV, true)?.with_window(&window)?;
+//!     let device = Device::new(ShaderFormat::SPIRV | ShaderFormat::MSL, true)?.with_window(&window)?;
 
 //!     // create platform and renderer
 //!     let mut imgui = ImGuiSdl3::new(&device, &window, |ctx| {
@@ -44,7 +44,7 @@
 //!
 //!         let mut command_buffer = device.acquire_command_buffer()?;
 //!
-//!         if let Ok(swapchain) = command_buffer.wait_and_acquire_swapchain_texture(&window) {
+//!         if let Ok(Some(swapchain)) = command_buffer.wait_and_acquire_swapchain_texture(&window) {
 //!             let color_targets = [ColorTargetInfo::default()
 //!                 .with_texture(&swapchain)
 //!                 .with_load_op(LoadOp::CLEAR)
