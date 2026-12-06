@@ -4,6 +4,10 @@ use emu6502::bus::Bus;
 use emu6502::bus::Dongle;
 use emu6502::bus::IODevice;
 use emu6502::mmu::AuxType;
+
+#[cfg(feature = "pcap")]
+use emu6502::network::Uthernet2;
+
 use emu6502::video::{DisplayMode, Video};
 //use emu6502::bus::Mem;
 //use emu6502::trace::trace;
@@ -900,6 +904,21 @@ struct EmulatorState {
     show_settings: bool,
     prev_settings: Vec<usize>,
     current_settings: Vec<usize>,
+    #[cfg(feature = "pcap")]
+    network: NetworkState,
+}
+
+/// Network interface selection state for the Uthernet2 card (global: only
+/// one Uthernet2 card is supported).
+#[cfg(feature = "pcap")]
+#[derive(Default)]
+struct NetworkState {
+    /// Interface names cached from the card so the combo renders without
+    /// re-enumerating interfaces every frame.
+    interfaces_cached: Vec<String>,
+    /// Selected index into `interfaces_cached`, or None for "Default"
+    /// (let pcap pick the interface).
+    selected: Option<usize>,
 }
 
 impl EmulatorState {
@@ -920,6 +939,8 @@ impl EmulatorState {
             show_settings: false,
             prev_settings: Vec::new(),
             current_settings: Vec::new(),
+            #[cfg(feature = "pcap")]
+            network: NetworkState::default(),
         }
     }
 }
@@ -5068,7 +5089,7 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
     let mut is_open = true;
     let _ = ui
         .modal_popup_config("Settings##settings")
-        .flags(imgui::WindowFlags::NO_RESIZE | imgui::WindowFlags::NO_SAVED_SETTINGS)
+        .flags(imgui::WindowFlags::NO_SAVED_SETTINGS | imgui::WindowFlags::ALWAYS_AUTO_RESIZE)
         .opened(&mut is_open)
         .build(|| {
             // The lock is taken only here: `build` does not run the closure
@@ -5092,6 +5113,43 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
                 ui.same_line();
                 ui.set_next_item_width(250.0);
                 ui.combo_simple_string(format!("##slot_{i}"), item, &items);
+
+                // Show a settings button for cards that have their own dialog
+                // (Passport MIDI, Uthernet2), otherwise reserve the same
+                // space for alignment
+                let device_index = *item;
+                let device_name = if device_index < items.len() {
+                    items[device_index]
+                } else {
+                    ""
+                };
+                if device_name == "Uthernet2" {
+                    #[cfg(feature = "pcap")]
+                    {
+                        ui.same_line();
+                        if ui.small_button(format!("...##uthernet_settings_{i}")) {
+                            // Cache the interface list and remember the configured
+                            // selection at open time (the card is behind the CPU
+                            // lock held by this closure).
+                            let current = cpu.bus.uthernet2.get_interface();
+                            let ifaces = cpu.bus.uthernet2.list_interfaces();
+                            state.network.selected =
+                                current.and_then(|name| ifaces.iter().position(|s| *s == name));
+                            state.network.interfaces_cached = ifaces;
+                            // Same ID context as the MIDI dialog: a child of the
+                            // Settings popup, not a replacement for it.
+                            ui.open_popup("Uthernet2 Settings");
+                        }
+                    }
+                    #[cfg(not(feature = "pcap"))]
+                    {
+                        ui.same_line();
+                        ui.dummy([30.0, 0.0]);
+                    }
+                } else {
+                    ui.same_line();
+                    ui.dummy([30.0, 0.0]);
+                }
             }
 
             if cpu.is_apple2e() {
@@ -5113,7 +5171,16 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
                 ui.cursor_pos()[1],
             ]);
 
-            if ui.is_key_pressed(imgui::Key::Escape) {
+            #[cfg(feature = "pcap")]
+            let network_dialog_open =
+                prepare_uthernet2_settings(ui, &mut cpu.bus.uthernet2, &mut state.network);
+
+            #[cfg(not(feature = "pcap"))]
+            let network_dialog_open = false;
+
+            // Escape only closes Settings when a child dialog isn't showing;
+            // otherwise it is handled by the child (which returns to Settings).
+            if ui.is_key_pressed(imgui::Key::Escape) && !network_dialog_open {
                 *selected = prev_selected.clone();
                 ui.close_current_popup();
             }
@@ -5132,6 +5199,85 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
                 ui.close_current_popup();
             }
         });
+}
+
+/// Begin the Uthernet2 network-interface popup. Like the Passport MIDI
+/// dialog it must be called from inside the Settings modal's build closure
+/// so it nests as a child of Settings (same ID context for `open_popup` and
+/// this `Begin`), otherwise ImGui would close Settings when opening it.
+///
+/// Returns true while the popup is showing (so the parent can leave Escape
+/// handling to it).
+#[cfg(feature = "pcap")]
+fn prepare_uthernet2_settings(
+    ui: &imgui::Ui,
+    uthernet: &mut Uthernet2,
+    network: &mut NetworkState,
+) -> bool {
+    let mut is_open = true;
+
+    ui.modal_popup_config("Uthernet2 Settings")
+        .flags(imgui::WindowFlags::NO_SAVED_SETTINGS | imgui::WindowFlags::ALWAYS_AUTO_RESIZE)
+        .opened(&mut is_open)
+        .build(|| {
+            ui.align_text_to_frame_padding();
+            ui.text("Interface:");
+            ui.same_line();
+            ui.set_next_item_width(250.0);
+            let mut idx = network.selected.map(|i| i + 1).unwrap_or(0);
+            let items: Vec<&str> = std::iter::once("Default")
+                .chain(network.interfaces_cached.iter().map(|s| s.as_str()))
+                .collect();
+            if ui.combo_simple_string("##uthernet_interface", &mut idx, &items) {
+                network.selected = if idx == 0 { None } else { Some(idx - 1) };
+            }
+            if network.interfaces_cached.is_empty() {
+                ui.text_disabled("(no network interfaces found)");
+            }
+
+            ui.separator();
+
+            let content_region_max_x = ui.content_region_avail()[0];
+            let indentation = content_region_max_x * 0.5;
+
+            // Set the cursor position before drawing the buttons
+            ui.set_cursor_pos([
+                indentation - ui.current_font_size() * 2.0,
+                ui.cursor_pos()[1],
+            ]);
+
+            if ui.is_key_pressed(imgui::Key::Escape) {
+                // Discard the pending selection.
+                restore_network_selection(uthernet, network);
+                ui.close_current_popup();
+            }
+
+            if ui.button("OK") {
+                match network.selected {
+                    Some(i) if i < network.interfaces_cached.len() => {
+                        uthernet.set_interface(network.interfaces_cached[i].clone());
+                    }
+                    _ => uthernet.clear_interface(),
+                }
+                ui.close_current_popup();
+            }
+
+            ui.same_line();
+
+            if ui.button("Cancel") {
+                restore_network_selection(uthernet, network);
+                ui.close_current_popup();
+            }
+        })
+        .is_some()
+}
+
+/// Reset the pending interface selection to what the card actually has.
+#[cfg(feature = "pcap")]
+fn restore_network_selection(uthernet: &Uthernet2, network: &mut NetworkState) {
+    let current = uthernet.get_interface();
+    network.selected =
+        current.and_then(|name| network.interfaces_cached.iter().position(|s| *s == name));
 }
 
 fn prepare_statusbar(
