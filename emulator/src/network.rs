@@ -997,14 +997,22 @@ impl Uthernet2 {
     fn find_pcap_device(&self) -> Option<pcap::Device> {
         // Attempt to find the device based on provided interface name or default to lookup
         if let Some(name) = &self.interface {
+            let adapter_name = if let Some((adapter, _device)) = name.split_once(" - ") {
+                adapter
+            } else {
+                name
+            };
+
             match pcap::Device::list() {
                 Ok(devices) => {
                     for device in devices {
-                        if device.name.to_lowercase().contains(&name.to_lowercase())
-                            || device
-                                .desc
-                                .as_ref()
-                                .is_some_and(|s| s.to_lowercase().contains(&name.to_lowercase()))
+                        if device
+                            .name
+                            .to_lowercase()
+                            .contains(&adapter_name.to_lowercase())
+                            || device.desc.as_ref().is_some_and(|s| {
+                                s.to_lowercase().contains(&adapter_name.to_lowercase())
+                            })
                         {
                             return Some(device);
                         }
