@@ -355,6 +355,10 @@ impl Uthernet2 {
         self.interface.clone()
     }
 
+    pub fn clear_interface(&mut self) {
+        self.interface = None;
+    }
+
     fn auto_increment(&mut self) {
         // If auto increment mode is enabled, increment the address
         // Auto-increment is only available if indirect bus i/f mode is enabled

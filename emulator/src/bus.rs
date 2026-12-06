@@ -435,16 +435,16 @@ impl Bus {
             // happen on the cycle a sample is taken, just before it.
             let (audio, disk) = (&mut self.audio, &mut self.disk);
             audio.tick_with_disk(disk);
-
-            // Passport MIDI: tick the single card's ACIA and PTM at the fixed
-            // 1,020,484 Hz Apple II clock rate, independent of emulation speed.
-            if self.passport.is_enabled() {
-                self.passport.tick_emulated_cycle();
-            }
         }
 
         if !self.disable_disk && self.disk.is_motor_off_pending() {
             self.disk.tick();
+        }
+
+        // Passport MIDI: tick the single card's ACIA and PTM at the fixed
+        // 1,020,484 Hz Apple II clock rate, independent of emulation speed.
+        if self.passport.is_enabled() {
+            self.passport.tick_emulated_cycle();
         }
     }
 
