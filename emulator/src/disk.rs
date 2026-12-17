@@ -1929,11 +1929,7 @@ impl DiskDrive {
                         disk.trackmap[nominal_track as usize] = TrackType::Tmap;
                         byte_index += 1;
                     }
-                    2 => {
-                        disk.tmap_data[byte_index] = 0xff;
-                        byte_index += 1;
-                    }
-                    3 => {
+                    2 | 3 => {
                         disk.tmap_data[byte_index] = nominal_track + 1;
                         disk.trackmap[(nominal_track + 1) as usize] = TrackType::Tmap;
                         byte_index += 1;
