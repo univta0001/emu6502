@@ -1172,6 +1172,14 @@ fn handle_clipboard_paste(event: &Event, state: &EmulatorState, shared: &EmuShar
             keymod,
             ..
         } => keymod.contains(Mod::LSHIFTMOD) || keymod.contains(Mod::RSHIFTMOD),
+        Event::KeyDown {
+            keycode: Some(Keycode::Kp0),
+            keymod,
+            ..
+        } => {
+            !keymod.contains(Mod::NUMMOD)
+                && (keymod.contains(Mod::LSHIFTMOD) || keymod.contains(Mod::RSHIFTMOD))
+        }
         Event::MouseButtonDown {
             mouse_btn: sdl3::mouse::MouseButton::Middle,
             ..

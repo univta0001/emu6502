@@ -195,15 +195,17 @@ impl MidiBridge {
         let port_name = MidiInput::new("emu6502-midi-in")?.port_name(port)?;
 
         let in_tx = self.in_tx.clone();
-        let conn = MidiInput::new("emu6502-midi-in")?.connect(
-            port,
-            &format!("emu6502-{}", port_name),
-            move |_timestamp, data, _| {
-                // Send raw MIDI bytes to emulated card
-                let _ = in_tx.send(data.to_vec());
-            },
-            (),
-        )?;
+        let conn = MidiInput::new("emu6502-midi-in")?
+            .connect(
+                port,
+                &format!("emu6502-{}", port_name),
+                move |_timestamp, data, _| {
+                    // Send raw MIDI bytes to emulated card
+                    let _ = in_tx.send(data.to_vec());
+                },
+                (),
+            )
+            .map_err(|e| e.to_string())?;
 
         self._in_conn = Some(conn);
         self.selected_input = Some(port_index);
@@ -223,7 +225,8 @@ impl MidiBridge {
         let port_name = MidiOutput::new("emu6502-midi-out")?.port_name(port)?;
 
         let conn = MidiOutput::new("emu6502-midi-out")?
-            .connect(port, &format!("emu6502-{}", port_name))?;
+            .connect(port, &format!("emu6502-{}", port_name))
+            .map_err(|e| e.to_string())?;
 
         self._out_conn = Some(conn);
         self.selected_output = Some(port_index);
