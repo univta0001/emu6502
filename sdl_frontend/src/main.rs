@@ -37,11 +37,14 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use strum::IntoEnumIterator;
 
 use chrono::Local;
+
+mod midi;
+use midi::{MidiBridge, MidiCommand};
 
 use imgui::{SliderFlags, StyleVar};
 use imgui_sdl3::ImGuiSdl3;
@@ -842,6 +845,18 @@ struct EmuShared {
     stats: Stats,
     #[cfg(feature = "mcp")]
     mcp: McpControl,
+    // MIDI: the `MidiBridge` itself lives on the emulator thread (it is
+    // passed to `emulator_thread` below), so nothing here locks it. The UI
+    // asks for connections with `midi_cmd` and reads back the status the
+    // emulator publishes after applying a command.
+    midi_cmd: Sender<MidiCommand>,
+    midi_in_connected: AtomicBool,
+    midi_out_connected: AtomicBool,
+    // Ports the emulator actually connected (`usize::MAX` = disconnected).
+    // Settings -> Cancel restores the combos from these, so Cancel always
+    // falls back to what is really connected rather than to a stale request.
+    midi_connected_input: AtomicUsize,
+    midi_connected_output: AtomicUsize,
     clipboard_text: Mutex<String>,
     // Set by the UI thread when new clipboard text is available, so the
     // emulator thread only takes the clipboard_text lock when needed.
@@ -904,8 +919,25 @@ struct EmulatorState {
     show_settings: bool,
     prev_settings: Vec<usize>,
     current_settings: Vec<usize>,
+    midi: MidiState,
     #[cfg(feature = "pcap")]
     network: NetworkState,
+}
+
+/// MIDI port selection state for the Passport MIDI card (global: only one
+/// Passport card is supported).
+#[derive(Default)]
+struct MidiState {
+    /// Selected input port index, or None for "Disconnected".
+    input_port: Option<usize>,
+    /// Selected output port index, or None for "Disconnected".
+    output_port: Option<usize>,
+    /// Port names captured from the bridge while it is built on the main
+    /// thread, before the emulator thread starts. The bridge then belongs to
+    /// that thread and is never locked by the UI, so the combos read these
+    /// instead of re-enumerating ports every frame.
+    input_ports_cached: Vec<String>,
+    output_ports_cached: Vec<String>,
 }
 
 /// Network interface selection state for the Uthernet2 card (global: only
@@ -939,6 +971,7 @@ impl EmulatorState {
             show_settings: false,
             prev_settings: Vec::new(),
             current_settings: Vec::new(),
+            midi: MidiState::default(),
             #[cfg(feature = "pcap")]
             network: NetworkState::default(),
         }
@@ -1327,25 +1360,25 @@ FLAGS:
     --h2 PATH          Set the file path for hard disk 2
     --s1 device        Device slot 1
                        Value: none,harddisk,mboard,z80,mouse,parallel,ramfactor,
-                              diskii,diskii13,saturn,vidhd
+                              diskii,diskii13,saturn,vidhd,passport
     --s2 device        Device slot 2
                        Value: none,harddisk,mboard,z80,mouse,parallel,ramfactor,
-                              diskii,diskii13,saturn,vidhd
+                              diskii,diskii13,saturn,vidhd,passport
     --s3 device        Device slot 3
                        Value: none,harddisk,mboard,z80,mouse,parallel,ramfactor,
-                              diskii,diskii13,saturn,vidhd,videoterm
+                              diskii,diskii13,saturn,vidhd,videoterm,passport
     --s4 device        Device slot 4
                        Value: none,harddisk,mboard,z80,mouse,parallel,ramfactor,
-                              diskii,diskii13,saturn,vidhd
+                              diskii,diskii13,saturn,vidhd,passport
     --s5 device        Device slot 5
                        Value: none,harddisk,mboard,z80,mouse,parallel,ramfactor,
-                              diskii,diskii13,saturn,vidhd
+                              diskii,diskii13,saturn,vidhd,passport
     --s6 device        Device slot 6
                        Value: none,harddisk,mboard,z80,mouse,parallel,ramfactor,
-                              diskii,diskii13,saturn,vidhd
+                              diskii,diskii13,saturn,vidhd,passport
     --s7 device        Device slot 7
                        Value: none,harddisk,mboard,z80,mouse,parallel,ramfactor,
-                              diskii,diskii13,saturn,vidhd
+                              diskii,diskii13,saturn,vidhd,passport
     --weakbit rate     Set the random weakbit error rate (Default is 0.3)
     --opt_timing rate  Override the optimal timing (Default is 32)
     --rgb              Enable RGB mode (Default: RGB mode disabled)
@@ -1775,6 +1808,8 @@ fn register_device(cpu: &mut CPU, device: &str, slot: usize, mboard: &mut usize,
             cpu.bus.register_device(IODevice::Saturn(*saturn), slot);
             cpu.bus.mem.init_saturn_memory(*saturn as usize + 1);
         }
+        "passport" => cpu.bus.register_device(IODevice::Passport, slot),
+        "midi" => cpu.bus.register_device(IODevice::Passport, slot), // deprecated alias
         _ => {}
     }
 }
@@ -2932,6 +2967,57 @@ fn update_mouse_state(cpu: &mut CPU, event_pump: &sdl3::EventPump, state: &mut E
     }
 }
 
+/// Publish what the emulator thread has connected so the UI can show the MIDI
+/// status - and let Settings -> Cancel restore the combos - without touching
+/// the bridge itself. Four relaxed stores per frame is cheaper than a lock
+/// that both threads would have to take.
+fn publish_midi_status(shared: &EmuShared, midi: &MidiBridge) {
+    shared
+        .midi_in_connected
+        .store(midi.is_input_connected(), Ordering::Relaxed);
+    shared
+        .midi_out_connected
+        .store(midi.is_output_connected(), Ordering::Relaxed);
+    shared
+        .midi_connected_input
+        .store(midi.selected_input.unwrap_or(usize::MAX), Ordering::Relaxed);
+    shared.midi_connected_output.store(
+        midi.selected_output.unwrap_or(usize::MAX),
+        Ordering::Relaxed,
+    );
+}
+
+/// Apply the connect requests the UI queued since the last frame. The bridge
+/// belongs to this thread, so applying one needs no lock at all - the queue is
+/// what keeps the two threads from ever sharing it.
+///
+/// A request made while the machine is parked (an MCP pause, a pending reload)
+/// is applied on the first frame after it resumes.
+fn pump_midi_commands(
+    shared: &EmuShared,
+    midi: &mut MidiBridge,
+    midi_cmd_rx: &Receiver<MidiCommand>,
+) {
+    while let Ok(command) = midi_cmd_rx.try_recv() {
+        match command {
+            MidiCommand::Connect { input, output } => {
+                // Reconnect to the selected ports. Disconnect first so the
+                // previous midir connection is closed (connect_input
+                // overwrites without closing, otherwise it leaks).
+                midi.disconnect_input();
+                midi.disconnect_output();
+                if let Some(index) = input {
+                    let _ = midi.connect_input(index);
+                }
+                if let Some(index) = output {
+                    let _ = midi.connect_output(index);
+                }
+            }
+        }
+    }
+    publish_midi_status(shared, midi);
+}
+
 // Runs the CPU emulation and audio generation on a separate thread so that
 // audio keeps playing while the UI thread is blocked (e.g. while the window
 // is being moved or a file dialog is open).
@@ -2939,7 +3025,22 @@ fn update_mouse_state(cpu: &mut CPU, event_pump: &sdl3::EventPump, state: &mut E
 // The thread steps one frame worth of CPU cycles, feeds the generated samples
 // into the SDL audio stream, then releases the CPU lock and sleeps for the
 // remainder of the video period, so the UI thread can access the emulator.
-fn emulator_thread(shared: Arc<EmuShared>, mut audio_stream: SendAudioStream, mut dcyc: usize) {
+//
+// It also owns the `MidiBridge`: draining input, queueing output and running
+// the framer all happen here, once per frame, which is why the UI thread never
+// locks the bridge - it queues a `MidiCommand` instead (see `pump_midi_commands`).
+fn emulator_thread(
+    shared: Arc<EmuShared>,
+    mut audio_stream: SendAudioStream,
+    mut dcyc: usize,
+    mut midi: MidiBridge,
+    midi_cmd_rx: Receiver<MidiCommand>,
+) {
+    // Publish the state the main thread already connected (`--midi-in` /
+    // `--midi-out`) before the first frame runs, so the UI never shows a
+    // stale "Disconnected" for a port that is live.
+    publish_midi_status(&shared, &midi);
+
     // `fastrand` keeps its state per thread: seed this thread's stream so the
     // disk noise generator (and the joystick jitter) produce the same stream in
     // every run that was started with the same `--seed`.
@@ -2971,6 +3072,51 @@ fn emulator_thread(shared: Arc<EmuShared>, mut audio_stream: SendAudioStream, mu
         let mut resume_epoch = shared.mcp.epoch();
 
         'break_loop: loop {
+            // Apply any connect request the UI queued, then drain native MIDI
+            // input and inject it into the emulated Passport card. The bridge
+            // is owned by this thread, so none of this takes a lock.
+            pump_midi_commands(&shared, &mut midi, &midi_cmd_rx);
+            {
+                let midi_messages = midi.drain_input();
+                if !midi_messages.is_empty() {
+                    let mut cpu = shared.cpu.lock_emulator();
+                    if cpu.bus.passport.is_enabled() {
+                        for msg in midi_messages {
+                            cpu.bus.passport.inject_midi_input(&msg);
+                        }
+                    }
+                }
+            }
+
+            // Drain MIDI output from emulated Passport card and send to native MIDI
+            {
+                let midi_output = {
+                    let mut cpu = shared.cpu.lock_emulator();
+                    let mut output = Vec::new();
+                    if cpu.bus.passport.is_enabled() {
+                        while let Some(byte) = cpu.bus.passport.take_midi_output() {
+                            output.push(byte);
+                        }
+                    }
+                    output
+                };
+                if !midi_output.is_empty() {
+                    let cpu = shared.cpu.lock_emulator();
+                    if cpu.full_speed == CpuSpeed::SPEED_FASTEST || cpu.bus.disable_audio {
+                        // Send all notes off to all channels
+                        for ch in 0..16 {
+                            midi.send_output(vec![0xb0 | ch]);
+                            midi.send_output(vec![123]);
+                            midi.send_output(vec![0x0]);
+                        }
+                    } else {
+                        for byte in midi_output {
+                            midi.send_output(vec![byte]);
+                        }
+                    }
+                }
+            }
+
             let (halted, cpu_cycles, cpu_mhz, adj_ms, normal_cpu_speed, track_info, disk_activity) = {
                 let mut cpu = shared.cpu.lock_emulator();
 
@@ -3155,6 +3301,9 @@ fn emulator_thread(shared: Arc<EmuShared>, mut audio_stream: SendAudioStream, mu
                     disk_activity,
                 )
             };
+
+            // Process MIDI output from emulated card to native MIDI (outside CPU lock)
+            midi.process_output();
 
             // MCP: a step budget or breakpoint paused the emulator mid-frame.
             // Re-park and restart the run loop; `dcyc` keeps the partial frame
@@ -3941,6 +4090,22 @@ impl App {
         emulator_state.prev_settings = get_slot_settings(&cpu);
         emulator_state.current_settings = emulator_state.prev_settings.clone();
 
+        // Build the MIDI bridge here, before anything can share it: from now
+        // on it belongs to the emulator thread (it is handed to
+        // `emulator_thread` below), so neither the UI nor `EmuShared` ever
+        // holds it - the UI queues a `MidiCommand` instead and reads back the
+        // status the emulator publishes as atomics.
+        let midi_bridge = MidiBridge::new().unwrap_or_default();
+
+        // Capture the port names while the bridge is still ours: the UI must
+        // not ask the emulator thread's bridge for them every frame.
+        emulator_state.midi.input_ports_cached = midi_bridge.input_port_names();
+        emulator_state.midi.output_ports_cached = midi_bridge.output_port_names();
+
+        // Queue the UI -> emulator connect requests (the emulator half is
+        // moved into the emulator thread together with the bridge).
+        let (midi_cmd_tx, midi_cmd_rx) = std::sync::mpsc::channel();
+
         // State shared between the UI thread and the emulator thread
         let shared = Arc::new(EmuShared {
             cpu: CpuMutex::new(cpu),
@@ -3948,6 +4113,11 @@ impl App {
             stats: Stats::default(),
             #[cfg(feature = "mcp")]
             mcp: McpControl::new(),
+            midi_cmd: midi_cmd_tx,
+            midi_in_connected: AtomicBool::new(false),
+            midi_out_connected: AtomicBool::new(false),
+            midi_connected_input: AtomicUsize::new(usize::MAX),
+            midi_connected_output: AtomicUsize::new(usize::MAX),
             clipboard_text: Mutex::new(String::new()),
             clipboard_pending: AtomicBool::new(false),
             reload_cpu: AtomicBool::new(false),
@@ -3971,7 +4141,7 @@ impl App {
         let emu_handle = thread::Builder::new()
             .name("emulator".to_string())
             .spawn(move || {
-                emulator_thread(emu_shared, audio_stream, dcyc);
+                emulator_thread(emu_shared, audio_stream, dcyc, midi_bridge, midi_cmd_rx);
             })?;
 
         // Start the MCP server. Its thread ends when the client closes stdin
@@ -4155,6 +4325,7 @@ fn parse_args(
 
     let mut slot_mboard = 0;
     let mut slot_saturn = 0;
+    let mut passport_slot: Option<usize> = None;
 
     if pargs.contains("--vidhd") {
         register_device(cpu, "vidhd", 3, &mut slot_mboard, &mut slot_saturn);
@@ -4176,6 +4347,15 @@ fn parse_args(
             _ => unreachable!(),
         };
         if let Some(device) = pargs.opt_value_from_str::<_, String>(slot_setting)? {
+            if matches!(device.as_str(), "passport" | "midi") {
+                if let Some(configured_slot) = passport_slot {
+                    eprintln!(
+                        "Only one Passport MIDI card is supported; slot {configured_slot} is already configured."
+                    );
+                    return Ok(true);
+                }
+                passport_slot = Some(slot);
+            }
             register_device(cpu, &device, slot, &mut slot_mboard, &mut slot_saturn);
         }
     }
@@ -4999,6 +5179,7 @@ fn update_settings(cpu: &mut CPU, settings: &[usize]) -> bool {
     let mut hard_disk_count = 0;
     let mut disk_drive_count = 0;
     let mut saturn_count = 0;
+    let mut passport_count = 0;
 
     let iodevice_items: Vec<_> = IODevice::iter().collect();
 
@@ -5008,8 +5189,9 @@ fn update_settings(cpu: &mut CPU, settings: &[usize]) -> bool {
         cpu.bus.mem.set_saturn_memory(saturn_flag);
     }
 
-    // Check for disk, hard disk, mockingboard validity
-    // Only two mockingboards allowed, one disk drive and one hard disk
+    // Check for disk, hard disk, mockingboard, and Passport validity.
+    // Only two mockingboards, one disk drive, one hard disk, and one Passport
+    // card are allowed.
     for &device_index in &settings[1..8] {
         let device = iodevice_items[device_index];
         match device {
@@ -5032,6 +5214,13 @@ fn update_settings(cpu: &mut CPU, settings: &[usize]) -> bool {
                     return false;
                 }
                 hard_disk_count += 1;
+            }
+
+            IODevice::Passport => {
+                if passport_count >= 1 {
+                    return false;
+                }
+                passport_count += 1;
             }
 
             _ => {}
@@ -5123,7 +5312,16 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
                 } else {
                     ""
                 };
-                if device_name == "Uthernet2" {
+
+                if device_name == "Passport MIDI" {
+                    ui.same_line();
+                    if ui.small_button(format!("...##passport_settings_{i}")) {
+                        // Open as a child of the Settings modal: this runs in
+                        // the Settings popup's ID context, so the popup stacks
+                        // on top of Settings instead of replacing it.
+                        ui.open_popup("Passport MIDI Settings");
+                    }
+                } else if device_name == "Uthernet2" {
                     #[cfg(feature = "pcap")]
                     {
                         ui.same_line();
@@ -5171,6 +5369,12 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
                 ui.cursor_pos()[1],
             ]);
 
+            // Child MIDI dialog. It must be opened AND begun inside this
+            // closure (the Settings popup's ID context): opening it at the
+            // root level would make ImGui close Settings to make room for it.
+            let midi_dialog_open =
+                prepare_passport_midi_settings(shared, ui, selected, &mut state.midi);
+
             #[cfg(feature = "pcap")]
             let network_dialog_open =
                 prepare_uthernet2_settings(ui, &mut cpu.bus.uthernet2, &mut state.network);
@@ -5180,15 +5384,35 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
 
             // Escape only closes Settings when a child dialog isn't showing;
             // otherwise it is handled by the child (which returns to Settings).
-            if ui.is_key_pressed(imgui::Key::Escape) && !network_dialog_open {
+            if ui.is_key_pressed(imgui::Key::Escape) && !midi_dialog_open && !network_dialog_open {
                 *selected = prev_selected.clone();
                 ui.close_current_popup();
             }
 
             if ui.button("Ok") {
+                // Check if Passport is configured in any slot
+                let iodevice_items: Vec<&str> = IODevice::iter().map(|item| item.into()).collect();
+                let passport_configured = selected.iter().skip(1).take(7).any(|&idx| {
+                    idx < iodevice_items.len() && iodevice_items[idx] == "Passport MIDI"
+                });
+
                 if update_settings(&mut cpu, selected) {
                     *prev_selected = selected.clone();
                 }
+
+                // Apply the MIDI port selection. Passport not configured means
+                // "Disconnected" on both sides. The emulator thread owns the
+                // bridge and does the actual (re)connecting when it picks the
+                // command up, so there is no native MIDI call - and no reason
+                // to drop the CPU lock - on this thread.
+                if !passport_configured {
+                    state.midi.input_port = None;
+                    state.midi.output_port = None;
+                }
+                let _ = shared.midi_cmd.send(MidiCommand::Connect {
+                    input: state.midi.input_port,
+                    output: state.midi.output_port,
+                });
                 ui.close_current_popup();
             }
 
@@ -5196,9 +5420,162 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
 
             if ui.button("Cancel") {
                 *selected = prev_selected.clone();
+                // Restore MIDI port selections to what is actually connected
+                // (published by the emulator thread when it applied the last
+                // command).
+                let input = shared.midi_connected_input.load(Ordering::Relaxed);
+                state.midi.input_port = (input != usize::MAX).then_some(input);
+                let output = shared.midi_connected_output.load(Ordering::Relaxed);
+                state.midi.output_port = (output != usize::MAX).then_some(output);
                 ui.close_current_popup();
             }
         });
+}
+
+/// Begin the Passport MIDI settings popup. Must be called from inside the
+/// Settings modal's build closure so the popup nests as a child of Settings
+/// (same ID context for `open_popup` and this `Begin`), otherwise ImGui would
+/// close the Settings popup when opening this one.
+///
+/// Returns true while the popup is showing (so the parent can leave Escape
+/// handling to it).
+fn prepare_passport_midi_settings(
+    shared: &EmuShared,
+    ui: &imgui::Ui,
+    current_settings: &[usize],
+    midi: &mut MidiState,
+) -> bool {
+    let mut is_open = true;
+
+    let shown = ui
+        .modal_popup_config("Passport MIDI Settings")
+        .flags(
+            imgui::WindowFlags::NO_RESIZE
+                | imgui::WindowFlags::NO_SAVED_SETTINGS
+                | imgui::WindowFlags::ALWAYS_AUTO_RESIZE,
+        )
+        .opened(&mut is_open)
+        .build(|| {
+            // The port names were captured when the bridge was built on the
+            // main thread; the bridge itself belongs to the emulator thread
+            // and is never locked from here.
+
+            // Use one measured x-position for both combo boxes instead of
+            // padding the labels with spaces. This keeps them aligned when
+            // the font scale changes.
+            const ITEM_SPACING_X: f32 = 11.0;
+            let midi_combo_x =
+                ui.cursor_pos()[0] + ui.calc_text_size("MIDI Out:")[0] + ITEM_SPACING_X;
+
+            // Input port selection
+            let input_items: Vec<&str> = std::iter::once("Disconnected")
+                .chain(midi.input_ports_cached.iter().map(|s| s.as_str()))
+                .collect();
+            let mut input_idx = midi.input_port.map(|i| i + 1).unwrap_or(0);
+            ui.align_text_to_frame_padding();
+            ui.text("MIDI In:");
+            ui.same_line_with_pos(midi_combo_x);
+            ui.set_next_item_width(250.0);
+            if ui.combo_simple_string("##passport_midi_in", &mut input_idx, &input_items) {
+                midi.input_port = if input_idx == 0 {
+                    None
+                } else {
+                    Some(input_idx - 1)
+                };
+            }
+
+            // Output port selection
+            let output_items: Vec<&str> = std::iter::once("Disconnected")
+                .chain(midi.output_ports_cached.iter().map(|s| s.as_str()))
+                .collect();
+            let mut output_idx = midi.output_port.map(|i| i + 1).unwrap_or(0);
+            ui.align_text_to_frame_padding();
+            ui.text("MIDI Out:");
+            ui.same_line_with_pos(midi_combo_x);
+            ui.set_next_item_width(250.0);
+            if ui.combo_simple_string("##passport_midi_out", &mut output_idx, &output_items) {
+                midi.output_port = if output_idx == 0 {
+                    None
+                } else {
+                    Some(output_idx - 1)
+                };
+            }
+
+            // MIDI connection status
+            ui.separator();
+            ui.text("MIDI Status:");
+            // Published by the emulator thread; plain atomic loads, no lock.
+            let in_connected = shared.midi_in_connected.load(Ordering::Relaxed);
+            let out_connected = shared.midi_out_connected.load(Ordering::Relaxed);
+            ui.align_text_to_frame_padding();
+            ui.text("Input: ");
+            ui.same_line();
+            if in_connected {
+                ui.text_colored([0.0, 1.0, 0.0, 1.0], "Connected");
+            } else {
+                ui.text_colored([1.0, 0.0, 0.0, 1.0], "Disconnected");
+            }
+            ui.align_text_to_frame_padding();
+            ui.text("Output:");
+            ui.same_line();
+            if out_connected {
+                ui.text_colored([0.0, 1.0, 0.0, 1.0], "Connected");
+            } else {
+                ui.text_colored([1.0, 0.0, 0.0, 1.0], "Disconnected");
+            }
+
+            ui.separator();
+
+            let content_region_max_x = ui.content_region_avail()[0];
+            let indentation = content_region_max_x * 0.5;
+
+            // Set the cursor position before drawing the button
+            ui.set_cursor_pos([
+                indentation - ui.current_font_size() * 2.0,
+                ui.cursor_pos()[1],
+            ]);
+
+            if ui.is_key_pressed(imgui::Key::Escape) {
+                ui.close_current_popup();
+            }
+
+            if ui.button("OK") {
+                // Check if Passport is configured in any slot
+                let iodevice_items: Vec<&str> = IODevice::iter().map(|item| item.into()).collect();
+                let passport_configured = current_settings.iter().skip(1).take(7).any(|&idx| {
+                    idx < iodevice_items.len() && iodevice_items[idx] == "Passport MIDI"
+                });
+
+                // Hand the selection to the emulator thread, which owns the
+                // bridge and does the actual (re)connecting. No native MIDI
+                // call happens here, so it does not matter that the Settings
+                // closure still holds the CPU lock.
+                if !passport_configured {
+                    midi.input_port = None;
+                    midi.output_port = None;
+                }
+                let _ = shared.midi_cmd.send(MidiCommand::Connect {
+                    input: midi.input_port,
+                    output: midi.output_port,
+                });
+                ui.close_current_popup();
+            }
+
+            ui.same_line();
+
+            if ui.button("Cancel") {
+                // Restore MIDI port selections to what is actually connected
+                // (published by the emulator thread when it applied the last
+                // command).
+                let input = shared.midi_connected_input.load(Ordering::Relaxed);
+                midi.input_port = (input != usize::MAX).then_some(input);
+                let output = shared.midi_connected_output.load(Ordering::Relaxed);
+                midi.output_port = (output != usize::MAX).then_some(output);
+                ui.close_current_popup();
+            }
+        })
+        .is_some();
+    shown
 }
 
 /// Begin the Uthernet2 network-interface popup. Like the Passport MIDI

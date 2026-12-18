@@ -568,6 +568,8 @@ impl Bus {
                 self.passport.reset();
             }
         }
+
+        self.passport.set_enabled(self.passport_slot().is_some());
         self.setup_vidhd();
     }
 
