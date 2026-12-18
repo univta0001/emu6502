@@ -605,10 +605,11 @@ impl CPU {
     }
 
     pub(crate) fn addr_read_u16(&mut self, addr: u16) -> u16 {
-        let value = self.bus.unclocked_addr_read_u16(addr);
+        let low_value = self.bus.unclocked_addr_read(addr) as u16;
         self.tick();
+        let high_value = self.bus.unclocked_addr_read(addr + 1) as u16;
         self.tick();
-        value
+        high_value * 256 + low_value
     }
 
     pub(crate) fn addr_write(&mut self, addr: u16, value: u8) {
