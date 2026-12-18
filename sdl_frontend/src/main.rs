@@ -5296,6 +5296,7 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
             }
 
             let items: Vec<&str> = IODevice::iter().map(|item| item.into()).collect();
+            let item_obj: Vec<IODevice> = IODevice::iter().map(|item| item.into()).collect();
             for (i, item) in selected.iter_mut().enumerate().skip(1).take(7) {
                 ui.align_text_to_frame_padding();
                 ui.text(format!("Slot {i:3}:"));
@@ -5308,12 +5309,12 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
                 // space for alignment
                 let device_index = *item;
                 let device_name = if device_index < items.len() {
-                    items[device_index]
+                    item_obj[device_index]
                 } else {
-                    ""
+                    IODevice::None
                 };
 
-                if device_name == "Passport MIDI" {
+                if device_name == IODevice::Passport {
                     ui.same_line();
                     if ui.small_button(format!("...##passport_settings_{i}")) {
                         // Open as a child of the Settings modal: this runs in
@@ -5321,7 +5322,7 @@ fn prepare_settings(shared: &EmuShared, ui: &imgui::Ui, state: &mut EmulatorStat
                         // on top of Settings instead of replacing it.
                         ui.open_popup("Passport MIDI Settings");
                     }
-                } else if device_name == "Uthernet2" {
+                } else if device_name == IODevice::Uthernet2 {
                     #[cfg(feature = "pcap")]
                     {
                         ui.same_line();
@@ -5541,9 +5542,10 @@ fn prepare_passport_midi_settings(
 
             if ui.button("OK") {
                 // Check if Passport is configured in any slot
-                let iodevice_items: Vec<&str> = IODevice::iter().map(|item| item.into()).collect();
+                let iodevice_items: Vec<IODevice> =
+                    IODevice::iter().map(|item| item.into()).collect();
                 let passport_configured = current_settings.iter().skip(1).take(7).any(|&idx| {
-                    idx < iodevice_items.len() && iodevice_items[idx] == "Passport MIDI"
+                    idx < iodevice_items.len() && iodevice_items[idx] == IODevice::Passport
                 });
 
                 // Hand the selection to the emulator thread, which owns the
