@@ -1391,7 +1391,7 @@ impl Card for Uthernet2 {
         let io_addr = ((addr & 0x00ff) - ((slot as u16) << 4)) as u8;
         let addr = io_addr & U2_C0X_MASK;
 
-        let mut return_value = 0;
+        let mut return_value = value;
 
         match addr {
             // Mode register
@@ -1401,7 +1401,7 @@ impl Card for Uthernet2 {
                     self.set_mode_register(value);
                 } else {
                     //u2_debug!("Read Mode = {:02X}", self.mode);
-                    return_value = self.mode
+                    return_value = self.mode as u8
                 }
             }
 
@@ -1411,7 +1411,7 @@ impl Card for Uthernet2 {
                     self.addr = ((value as usize) << 8) | (self.addr & 0x00ff);
                     //u2_debug!("Write Address High = 0x{value:02X} 0x{:04X}", self.addr);
                 } else {
-                    return_value = (self.addr & 0xff00) >> 8;
+                    return_value = ((self.addr & 0xff00) >> 8) as u8;
                     //u2_debug!("Read Address High = 0x{value:02X} 0x{:04X}", self.addr);
                 }
             }
@@ -1422,7 +1422,7 @@ impl Card for Uthernet2 {
                     self.addr = (value as usize) | (self.addr & 0xff00);
                     //u2_debug!("Write Address Low = 0x{value:02X} 0x{:04X}",self.addr);
                 } else {
-                    return_value = self.addr & 0x00ff;
+                    return_value = (self.addr & 0x00ff) as u8;
                     //u2_debug!("Read Address Low = 0x{value:02X} 0x{:04X}",self.addr);
                 }
             }
@@ -1433,7 +1433,7 @@ impl Card for Uthernet2 {
                     self.write_value(value);
                 } else {
                     //let curr_addr = self.addr;
-                    return_value = self.read_value() as usize;
+                    return_value = self.read_value() as u8;
                     //u2_debug!("Read Data = 0x{curr_addr:04X} 0x{return_value:02X}");
                 }
             }
