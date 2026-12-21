@@ -722,7 +722,7 @@ impl Bus {
             IODevice::Passport => {
                 card_io_access!(self, self.passport, addr, value, 0, write_flag)
             }
-            _ => self.read_floating_bus() & 0x7f,
+            _ => self.read_floating_bus(),
         }
     }
 
