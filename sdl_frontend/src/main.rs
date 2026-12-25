@@ -2855,7 +2855,7 @@ fn render_frame(
 ) {
     let (sdl, device, window) = (ctx.0, ctx.1, ctx.2);
 
-    let Ok(mut cmd_buf) = device.acquire_command_buffer() else {
+    let Ok(cmd_buf) = device.acquire_command_buffer() else {
         return;
     };
     let Ok(swapchain) = cmd_buf.wait_and_acquire_swapchain_texture(window) else {

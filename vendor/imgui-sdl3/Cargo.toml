@@ -12,7 +12,7 @@ readme = "README.md"
 
 [dependencies]
 imgui = "0.12"
-sdl3 = "0.23"
+sdl3 = "0.24"
 
 [features]
 # Transpile shaders to MSL. Always on when building on macOS; enable it to cross-compile for macOS.
