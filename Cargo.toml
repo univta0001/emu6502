@@ -39,3 +39,4 @@ codegen-units = 1
 panic = "abort"
 debug = false
 strip = true
+trim-paths = "object"
